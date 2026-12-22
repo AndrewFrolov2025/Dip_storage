@@ -26,6 +26,7 @@ staticfiles/
 
 # IDE
 .idea/
+.gigaide/
 .vscode/
 *.iml
 
