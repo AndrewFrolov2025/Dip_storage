@@ -1,12 +1,13 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
+from .admin_mixins import SuperuserOnlyAdminMixin
 from .forms import UserAdminChangeForm, UserAdminCreationForm
-from .models import User
+from .models import Contact, User
 
 
 @admin.register(User)
-class UserAdmin(BaseUserAdmin):
+class UserAdmin(SuperuserOnlyAdminMixin, BaseUserAdmin):
     """
     Административная панель пользователей.
 
@@ -170,43 +171,137 @@ class UserAdmin(BaseUserAdmin):
         ),
     )
 
-    @staticmethod
-    def _can_manage_users(request):
+
+@admin.register(Contact)
+class ContactAdmin(SuperuserOnlyAdminMixin, admin.ModelAdmin):
+    """
+    Административная панель контактных данных.
+
+    Обеспечивает просмотр и управление адресами доставки
+    и контактными данными получателей заказов.
+
+    Управление контактами доступно только активным
+    суперпользователям с доступом в административную панель.
+    """
+
+    list_display = (
+        "id",
+        "user",
+        "recipient_name",
+        "phone",
+        "city",
+        "street",
+        "house",
+    )
+
+    list_display_links = (
+        "id",
+        "recipient_name",
+    )
+
+    list_filter = (
+        "city",
+    )
+
+    search_fields = (
+        "user__email",
+        "email",
+        "last_name",
+        "first_name",
+        "middle_name",
+        "phone",
+        "city",
+        "street",
+    )
+
+    search_help_text = (
+        "Поиск по электронной почте пользователя или получателя, "
+        "ФИО, телефону, городу и улице."
+    )
+
+    ordering = (
+        "-pk",
+    )
+
+    list_select_related = (
+        "user",
+    )
+
+    autocomplete_fields = (
+        "user",
+    )
+
+    list_per_page = 25
+
+    fieldsets = (
+        (
+            "Владелец контактных данных",
+            {
+                "fields": (
+                    "user",
+                ),
+            },
+        ),
+        (
+            "Получатель заказа",
+            {
+                "fields": (
+                    "last_name",
+                    "first_name",
+                    "middle_name",
+                ),
+            },
+        ),
+        (
+            "Контактная информация",
+            {
+                "fields": (
+                    "email",
+                    "phone",
+                ),
+            },
+        ),
+        (
+            "Адрес доставки",
+            {
+                "fields": (
+                    "city",
+                    "street",
+                    "house",
+                    "structure",
+                    "building",
+                    "apartment",
+                ),
+            },
+        ),
+    )
+
+    @admin.display(
+        description="Получатель",
+        ordering="last_name",
+    )
+    def recipient_name(self, obj):
         """
-        Проверяет право управления учётными записями пользователей.
+        Возвращает полное имя получателя заказа.
         """
-        return (
-            request.user.is_active
-            and request.user.is_staff
-            and request.user.is_superuser
+        return " ".join(
+            part
+            for part in (
+                obj.last_name,
+                obj.first_name,
+                obj.middle_name,
+            )
+            if part
         )
 
-    def has_module_permission(self, request):
+    def get_readonly_fields(self, request, obj=None):
         """
-        Ограничивает доступ к разделу пользователей.
-        """
-        return self._can_manage_users(request)
+        Запрещает изменение владельца существующего контакта.
 
-    def has_view_permission(self, request, obj=None):
+        При создании контакта владелец выбирается
+        администратором.
         """
-        Ограничивает просмотр пользователей.
-        """
-        return self._can_manage_users(request)
+        if obj is not None:
+            return ("user",)
 
-    def has_add_permission(self, request):
-        """
-        Ограничивает создание пользователей.
-        """
-        return self._can_manage_users(request)
-
-    def has_change_permission(self, request, obj=None):
-        """
-        Ограничивает изменение пользователей.
-        """
-        return self._can_manage_users(request)
-
-    def has_delete_permission(self, request, obj=None):
-        """
-        Ограничивает удаление пользователей.
-        """
-        return self._can_manage_users(request)
+        return ()
