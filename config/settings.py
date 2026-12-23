@@ -19,12 +19,7 @@ load_dotenv(BASE_DIR / ".env")
 # Security settings
 SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]
 
-DEBUG = os.getenv("DJANGO_DEBUG", "False").strip().lower() in {
-    "true",
-    "1",
-    "yes",
-    "on",
-}
+DEBUG = os.getenv("DJANGO_DEBUG", "False").strip().lower() in {"true", "1", "yes", "on"}
 
 ALLOWED_HOSTS = [
     host.strip()
@@ -51,6 +46,7 @@ INSTALLED_APPS = [
 
     # Local applications
     "users.apps.UsersConfig",
+    "products.apps.ProductsConfig",
     "catalog.apps.CatalogConfig",
     "orders.apps.OrdersConfig",
     "partners.apps.PartnersConfig",
@@ -104,6 +100,11 @@ DATABASES = {
         "PORT": os.getenv("POSTGRES_PORT", "5433"),
     }
 }
+
+
+# Custom user model
+
+AUTH_USER_MODEL = "users.User"
 
 
 # Password validation
