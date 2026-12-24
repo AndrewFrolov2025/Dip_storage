@@ -309,7 +309,7 @@ def create_product_info(
         shop=shop,
         category=category,
         defaults={
-            "external_id": lambda: next(
+            "external_id": next(
                 _shop_category_external_id_sequence
             ),
         },

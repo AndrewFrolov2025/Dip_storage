@@ -1,21 +1,23 @@
-﻿from collections import defaultdict
+from collections import defaultdict
 from decimal import Decimal
+from typing import Iterable
 
 from django.db import transaction
 from django.utils import timezone
 
 from products.models import ProductInfo
+from users.models import Contact
 
 from .exceptions import (
+    BasketItemNotFoundError,
     EmptyBasketError,
     InsufficientStockError,
     InvalidDeliveryContactError,
     InvalidOrderStatusError,
     InvalidOrderTransitionError,
-    OrderAlreadyProcessedError,
-    OrderCancellationNotAllowedError,
-    OrderConsistencyError,
-    OrderNotFoundError,
+    InvalidQuantityError,
+    InvalidSupplierOrderStatusError,
+    InvalidSupplierOrderTransitionError,
     OrderPriceChangedError,
     ProductUnavailableError,
     ShopUnavailableError,
@@ -30,116 +32,392 @@ from .models import (
 from .states import (
     OrderStatus,
     SupplierOrderStatus,
-    can_cancel_supplier_order,
     can_transition_order_status,
+    can_transition_supplier_order_status,
 )
 
 
-DELIVERY_SNAPSHOT_FIELDS = (
-    "last_name",
-    "first_name",
-    "middle_name",
-    "email",
-    "phone",
-    "city",
-    "street",
-    "house",
-    "structure",
-    "building",
-    "apartment",
-)
+def _validate_quantity(quantity: int) -> int:
+    """
+    Проверяет, что количество является положительным целым числом.
+    """
+
+    if isinstance(quantity, bool) or not isinstance(quantity, int):
+        raise InvalidQuantityError()
+
+    if quantity <= 0:
+        raise InvalidQuantityError()
+
+    return quantity
 
 
-def _delivery_snapshot(contact) -> dict[str, str]:
-    return {
-        field: getattr(contact, field, "")
-        for field in DELIVERY_SNAPSHOT_FIELDS
-    }
+def get_or_create_basket(user) -> Order:
+    """
+    Возвращает активную корзину пользователя.
+
+    Для каждого пользователя допускается только одна
+    активная корзина.
+    """
+
+    basket, _ = Order.objects.get_or_create(
+        user=user,
+        status=OrderStatus.BASKET,
+        defaults={
+            "contact": None,
+            "delivery_snapshot": {},
+            "total_amount": None,
+            "placed_at": None,
+            "comment": "",
+        },
+    )
+
+    return basket
 
 
-def _load_locked_order(order) -> Order:
-    order_id = getattr(order, "pk", order)
+def _get_offer_for_update(product_info_id: int) -> ProductInfo:
+    """
+    Загружает товарное предложение с блокировкой строки.
+
+    Блокировка предотвращает ситуацию, когда два параллельных
+    запроса одновременно изменяют остаток одного товара.
+    """
 
     try:
-        return (
-            Order.objects
-            .select_for_update()
-            .get(pk=order_id)
-        )
-    except Order.DoesNotExist as exc:
-        raise OrderNotFoundError from exc
-
-
-def _validate_basket_contact(order: Order):
-    if order.contact_id is None:
-        raise InvalidDeliveryContactError(
-            "ля оформления заказа необходимо выбрать "
-            "контакт доставки."
-        )
-
-    if order.contact.user_id != order.user_id:
-        raise InvalidDeliveryContactError
-
-
-def _load_locked_product_infos(items):
-    product_info_ids = {
-        item.product_info_id
-        for item in items
-    }
-
-    return {
-        product_info.pk: product_info
-        for product_info in (
+        offer = (
             ProductInfo.objects
             .select_for_update()
-            .select_related("shop", "product")
-            .filter(pk__in=product_info_ids)
+            .select_related("product", "shop")
+            .get(pk=product_info_id)
         )
+    except ProductInfo.DoesNotExist as exc:
+        raise ProductUnavailableError() from exc
+
+    if not offer.is_active:
+        raise ProductUnavailableError(
+            "Товарное предложение отключено поставщиком."
+        )
+
+    if not offer.shop.state:
+        raise ShopUnavailableError()
+
+    return offer
+
+
+def _check_stock(offer: ProductInfo, requested_quantity: int) -> None:
+    """
+    Проверяет наличие требуемого количества товара.
+    """
+
+    if offer.quantity < requested_quantity:
+        raise InsufficientStockError(
+            (
+                f"Недостаточно товара «{offer.product.name}». "
+                f"Доступно: {offer.quantity}."
+            )
+        )
+
+
+@transaction.atomic
+def add_item(
+    *,
+    user,
+    product_info_id: int,
+    quantity: int,
+) -> OrderItem:
+    """
+    Добавляет товар в корзину.
+
+    Если товар уже есть в корзине, его количество увеличивается.
+    """
+
+    quantity = _validate_quantity(quantity)
+    basket = get_or_create_basket(user)
+
+    offer = _get_offer_for_update(product_info_id)
+
+    item = (
+        OrderItem.objects
+        .select_for_update()
+        .filter(
+            order=basket,
+            product_info=offer,
+        )
+        .first()
+    )
+
+    current_quantity = item.quantity if item is not None else 0
+    new_quantity = current_quantity + quantity
+
+    _check_stock(offer, new_quantity)
+
+    if item is None:
+        item = OrderItem.objects.create(
+            order=basket,
+            supplier_order=None,
+            product_info=offer,
+            quantity=new_quantity,
+            unit_price=offer.price,
+            product_name=offer.product.name,
+            shop_name=offer.shop.name,
+            product_model=offer.model,
+            external_id=str(offer.external_id),
+        )
+    else:
+        item.quantity = new_quantity
+        item.save(
+            update_fields=[
+                "quantity",
+                "updated_at",
+            ]
+        )
+
+    return item
+
+
+@transaction.atomic
+def set_item_quantity(
+    *,
+    user,
+    item_id: int,
+    quantity: int,
+) -> OrderItem:
+    """
+    Устанавливает точное количество товара в корзине.
+    """
+
+    quantity = _validate_quantity(quantity)
+
+    basket = (
+        Order.objects
+        .select_for_update()
+        .filter(
+            user=user,
+            status=OrderStatus.BASKET,
+        )
+        .first()
+    )
+
+    if basket is None:
+        raise BasketItemNotFoundError()
+
+    try:
+        item = (
+            OrderItem.objects
+            .select_for_update()
+            .select_related(
+                "product_info",
+                "product_info__product",
+                "product_info__shop",
+            )
+            .get(
+                pk=item_id,
+                order=basket,
+            )
+        )
+    except OrderItem.DoesNotExist as exc:
+        raise BasketItemNotFoundError() from exc
+
+    offer = _get_offer_for_update(item.product_info_id)
+    _check_stock(offer, quantity)
+
+    if offer.price != item.unit_price:
+        raise OrderPriceChangedError()
+
+    item.quantity = quantity
+    item.save(
+        update_fields=[
+            "quantity",
+            "updated_at",
+        ]
+    )
+
+    return item
+
+
+@transaction.atomic
+def remove_item(
+    *,
+    user,
+    item_id: int,
+) -> None:
+    """
+    Удаляет товарную позицию из корзины.
+    """
+
+    basket = (
+        Order.objects
+        .select_for_update()
+        .filter(
+            user=user,
+            status=OrderStatus.BASKET,
+        )
+        .first()
+    )
+
+    if basket is None:
+        raise BasketItemNotFoundError()
+
+    deleted_count, _ = OrderItem.objects.filter(
+        pk=item_id,
+        order=basket,
+    ).delete()
+
+    if deleted_count == 0:
+        raise BasketItemNotFoundError()
+
+
+def _make_delivery_snapshot(contact: Contact) -> dict[str, str]:
+    """
+    Создаёт независимую копию контактных данных.
+
+    Если пользователь позднее изменит адрес,
+    оформленный заказ сохранит исходный адрес.
+    """
+
+    return {
+        "last_name": contact.last_name,
+        "first_name": contact.first_name,
+        "middle_name": contact.middle_name,
+        "email": contact.email,
+        "phone": contact.phone,
+        "city": contact.city,
+        "street": contact.street,
+        "house": contact.house,
+        "structure": contact.structure,
+        "building": contact.building,
+        "apartment": contact.apartment,
     }
 
 
-def _validate_basket_items(items, product_infos):
+def _get_checkout_contact(
+    *,
+    user,
+    contact_id: int,
+) -> Contact:
+    """
+    Возвращает контакт пользователя для доставки.
+    """
+
+    contact = (
+        Contact.objects
+        .filter(
+            pk=contact_id,
+            user=user,
+        )
+        .first()
+    )
+
+    if contact is None:
+        raise InvalidDeliveryContactError()
+
+    return contact
+
+
+def _validate_checkout_items(
+    items: Iterable[OrderItem],
+) -> Decimal:
+    """
+    Проверяет позиции корзины перед оформлением
+    и возвращает актуальную сумму.
+    """
+
+    total = Decimal("0.00")
+
     for item in items:
-        product_info = product_infos.get(item.product_info_id)
+        offer = _get_offer_for_update(item.product_info_id)
 
-        if product_info is None:
-            raise ProductUnavailableError(
-                "Товарное предложение больше не существует."
+        _check_stock(offer, item.quantity)
+
+        if offer.price != item.unit_price:
+            raise OrderPriceChangedError(
+                (
+                    f"Цена товара «{item.product_name}» изменилась. "
+                    "Обновите корзину."
+                )
             )
 
-        if not product_info.is_active:
-            raise ProductUnavailableError(
-                f"Товар «{product_info.product.name}» "
-                "недоступен для заказа."
-            )
+        total += item.line_total
 
-        if not product_info.shop.state:
-            raise ShopUnavailableError(
-                f"агазин «{product_info.shop.name}» "
-                "временно не принимает заказы."
-            )
-
-        if item.unit_price != product_info.price:
-            raise OrderPriceChangedError
-
-        if item.quantity > product_info.quantity:
-            raise InsufficientStockError(
-                f"едостаточно товара "
-                f"«{product_info.product.name}» на складе."
-            )
+    return total
 
 
-def _create_supplier_orders(order: Order, items):
-    grouped_items = defaultdict(list)
+@transaction.atomic
+def checkout(
+    *,
+    user,
+    contact_id: int,
+    comment: str = "",
+) -> Order:
+    """
+    Оформляет корзину в заказ.
+
+    Товары группируются по магазинам.
+    Для каждого поставщика создаётся отдельный SupplierOrder.
+    """
+
+    basket = (
+        Order.objects
+        .select_for_update()
+        .filter(
+            user=user,
+            status=OrderStatus.BASKET,
+        )
+        .first()
+    )
+
+    if basket is None:
+        raise EmptyBasketError()
+
+    items = list(
+        OrderItem.objects
+        .select_for_update()
+        .select_related(
+            "product_info",
+            "product_info__product",
+            "product_info__shop",
+        )
+        .filter(order=basket)
+        .order_by("id")
+    )
+
+    if not items:
+        raise EmptyBasketError()
+
+    contact = _get_checkout_contact(
+        user=user,
+        contact_id=contact_id,
+    )
+
+    total_amount = _validate_checkout_items(items)
+
+    basket.status = OrderStatus.NEW
+    basket.contact = contact
+    basket.delivery_snapshot = _make_delivery_snapshot(contact)
+    basket.total_amount = total_amount
+    basket.placed_at = timezone.now()
+    basket.comment = comment or ""
+
+    basket.save(
+        update_fields=[
+            "status",
+            "contact",
+            "delivery_snapshot",
+            "total_amount",
+            "placed_at",
+            "comment",
+            "updated_at",
+        ]
+    )
+
+    items_by_shop = defaultdict(list)
 
     for item in items:
-        grouped_items[item.product_info.shop_id].append(item)
+        items_by_shop[item.product_info.shop_id].append(item)
 
-    supplier_orders = []
-
-    for shop_id, shop_items in grouped_items.items():
+    for shop_id, shop_items in items_by_shop.items():
         shop = shop_items[0].product_info.shop
-        total_amount = sum(
+
+        supplier_total = sum(
             (
                 item.line_total
                 for item in shop_items
@@ -148,290 +426,142 @@ def _create_supplier_orders(order: Order, items):
         )
 
         supplier_order = SupplierOrder.objects.create(
-            order=order,
+            order=basket,
             shop=shop,
             shop_name=shop.name,
             status=SupplierOrderStatus.NEW,
-            total_amount=total_amount,
+            total_amount=supplier_total,
+        )
+
+        OrderItem.objects.filter(
+            pk__in=[item.pk for item in shop_items],
+        ).update(
+            supplier_order=supplier_order,
         )
 
         SupplierOrderStatusHistory.objects.create(
             supplier_order=supplier_order,
             previous_status=None,
             new_status=SupplierOrderStatus.NEW,
+            changed_by=user,
+            comment="Заказ создан.",
         )
 
-        for item in shop_items:
-            item.supplier_order = supplier_order
-            item.save(
-                update_fields=[
-                    "supplier_order",
-                    "updated_at",
-                ],
-            )
+    OrderStatusHistory.objects.create(
+        order=basket,
+        previous_status=None,
+        new_status=OrderStatus.NEW,
+        changed_by=user,
+        comment="Заказ оформлен покупателем.",
+    )
 
-        supplier_orders.append(supplier_order)
-
-    return supplier_orders
+    return basket
 
 
 @transaction.atomic
-def confirm_order(order: Order) -> Order:
-    """
-    формляет корзину покупателя.
-
-    роверяет цены, наличие товара и доступность магазина,
-    списывает складские остатки, разбивает заказ по магазинам
-    и создаёт историю статусов.
-    """
-
-    locked_order = _load_locked_order(order)
-
-    if not locked_order.is_basket:
-        raise OrderAlreadyProcessedError
-
-    if locked_order.is_empty:
-        raise EmptyBasketError
-
-    _validate_basket_contact(locked_order)
-
-    items = list(
-        OrderItem.objects
-        .filter(order=locked_order)
-        .select_related(
-            "product_info__product",
-            "product_info__shop",
-        )
-    )
-
-    product_infos = _load_locked_product_infos(items)
-    _validate_basket_items(items, product_infos)
-
-    total_amount = sum(
-        (
-            item.line_total
-            for item in items
-        ),
-        Decimal("0.00"),
-    )
-
-    for item in items:
-        product_info = product_infos[item.product_info_id]
-        product_info.quantity -= item.quantity
-        product_info.save(
-            update_fields=[
-                "quantity",
-                "updated_at",
-            ],
-        )
-
-    _create_supplier_orders(
-        locked_order,
-        items,
-    )
-
-    previous_status = locked_order.status
-
-    locked_order.status = OrderStatus.NEW
-    locked_order.total_amount = total_amount
-    locked_order.delivery_snapshot = _delivery_snapshot(
-        locked_order.contact,
-    )
-    locked_order.placed_at = timezone.now()
-    locked_order.save(
-        update_fields=[
-            "status",
-            "total_amount",
-            "delivery_snapshot",
-            "placed_at",
-            "updated_at",
-        ],
-    )
-
-    OrderStatusHistory.objects.create(
-        order=locked_order,
-        previous_status=previous_status,
-        new_status=OrderStatus.NEW,
-    )
-
-    return Order.objects.get(pk=locked_order.pk)
-
-
-def _cancel_locked_order(
-    order: Order,
+def change_order_status(
     *,
+    order_id: int,
+    new_status: str,
     changed_by=None,
     comment: str = "",
 ) -> Order:
-    if order.is_basket:
-        raise OrderCancellationNotAllowedError
+    """
+    Изменяет статус покупательского заказа.
 
-    if order.status == OrderStatus.CANCELED:
-        raise OrderAlreadyProcessedError
+    Метод предназначен для администратора или отдельного
+    административного API.
+    """
 
-    supplier_orders = list(
-        SupplierOrder.objects
+    try:
+        normalized_status = OrderStatus(new_status)
+    except ValueError as exc:
+        raise InvalidOrderStatusError() from exc
+
+    order = (
+        Order.objects
         .select_for_update()
-        .filter(order=order)
+        .get(pk=order_id)
     )
 
-    if not supplier_orders:
-        raise OrderConsistencyError(
-            "У оформленного заказа отсутствуют "
-            "заказы поставщиков."
+    if order.status == OrderStatus.BASKET:
+        raise InvalidOrderTransitionError(
+            "Корзину нельзя переводить в статус вручную. "
+            "Используйте checkout()."
         )
 
-    active_supplier_orders = [
-        supplier_order
-        for supplier_order in supplier_orders
-        if supplier_order.status != SupplierOrderStatus.CANCELED
-    ]
-
-    for supplier_order in active_supplier_orders:
-        if not can_cancel_supplier_order(
-            supplier_order.status,
-        ):
-            raise OrderCancellationNotAllowedError
-
-    active_supplier_order_ids = [
-        supplier_order.pk
-        for supplier_order in active_supplier_orders
-    ]
-
-    items = list(
-        OrderItem.objects
-        .select_for_update()
-        .filter(
-            supplier_order_id__in=active_supplier_order_ids,
-        )
-    )
-
-    product_info_ids = {
-        item.product_info_id
-        for item in items
-    }
-
-    product_infos = {
-        product_info.pk: product_info
-        for product_info in (
-            ProductInfo.objects
-            .select_for_update()
-            .filter(pk__in=product_info_ids)
-        )
-    }
-
-    for item in items:
-        product_info = product_infos[item.product_info_id]
-        product_info.quantity += item.quantity
-        product_info.save(
-            update_fields=[
-                "quantity",
-                "updated_at",
-            ],
-        )
-
-    for supplier_order in active_supplier_orders:
-        previous_status = supplier_order.status
-        supplier_order.status = SupplierOrderStatus.CANCELED
-        supplier_order.save(
-            update_fields=[
-                "status",
-                "updated_at",
-            ],
-        )
-
-        SupplierOrderStatusHistory.objects.create(
-            supplier_order=supplier_order,
-            previous_status=previous_status,
-            new_status=SupplierOrderStatus.CANCELED,
-            changed_by=changed_by,
-            comment=comment,
-        )
+    if not can_transition_order_status(
+        order.status,
+        normalized_status,
+    ):
+        raise InvalidOrderTransitionError()
 
     previous_status = order.status
-    order.status = OrderStatus.CANCELED
+    order.status = normalized_status
+
     order.save(
         update_fields=[
             "status",
             "updated_at",
-        ],
+        ]
     )
 
     OrderStatusHistory.objects.create(
         order=order,
         previous_status=previous_status,
-        new_status=OrderStatus.CANCELED,
+        new_status=normalized_status,
         changed_by=changed_by,
-        comment=comment,
+        comment=comment or "",
     )
 
-    return Order.objects.get(pk=order.pk)
+    return order
 
 
 @transaction.atomic
-def cancel_order(
-    order: Order,
+def change_supplier_order_status(
     *,
-    changed_by=None,
-    comment: str = "",
-) -> Order:
-    locked_order = _load_locked_order(order)
-
-    return _cancel_locked_order(
-        locked_order,
-        changed_by=changed_by,
-        comment=comment,
-    )
-
-
-@transaction.atomic
-def update_order_status(
-    order: Order,
+    supplier_order_id: int,
     new_status: str,
-    *,
     changed_by=None,
     comment: str = "",
-) -> Order:
+) -> SupplierOrder:
+    """
+    Изменяет статус части заказа поставщика.
+    """
+
     try:
-        normalized_status = OrderStatus(new_status)
+        normalized_status = SupplierOrderStatus(new_status)
     except ValueError as exc:
-        raise InvalidOrderStatusError from exc
+        raise InvalidSupplierOrderStatusError() from exc
 
-    locked_order = _load_locked_order(order)
+    supplier_order = (
+        SupplierOrder.objects
+        .select_for_update()
+        .get(pk=supplier_order_id)
+    )
 
-    if normalized_status == OrderStatus.CANCELED:
-        return _cancel_locked_order(
-            locked_order,
-            changed_by=changed_by,
-            comment=comment,
-        )
-
-    if locked_order.is_basket:
-        raise InvalidOrderTransitionError(
-            "орзина должна оформляться через confirm_order."
-        )
-
-    if not can_transition_order_status(
-        locked_order.status,
+    if not can_transition_supplier_order_status(
+        supplier_order.status,
         normalized_status,
     ):
-        raise InvalidOrderTransitionError
+        raise InvalidSupplierOrderTransitionError()
 
-    previous_status = locked_order.status
-    locked_order.status = normalized_status
-    locked_order.save(
+    previous_status = supplier_order.status
+    supplier_order.status = normalized_status
+
+    supplier_order.save(
         update_fields=[
             "status",
             "updated_at",
-        ],
+        ]
     )
 
-    OrderStatusHistory.objects.create(
-        order=locked_order,
+    SupplierOrderStatusHistory.objects.create(
+        supplier_order=supplier_order,
         previous_status=previous_status,
         new_status=normalized_status,
         changed_by=changed_by,
-        comment=comment,
+        comment=comment or "",
     )
 
-    return Order.objects.get(pk=locked_order.pk)
+    return supplier_order
