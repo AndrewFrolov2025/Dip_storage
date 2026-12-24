@@ -18,6 +18,7 @@ from .exceptions import (
     InvalidQuantityError,
     InvalidSupplierOrderStatusError,
     InvalidSupplierOrderTransitionError,
+    OrderAlreadyProcessedError,
     OrderPriceChangedError,
     ProductUnavailableError,
     ShopUnavailableError,
@@ -131,7 +132,16 @@ def add_item(
     """
 
     quantity = _validate_quantity(quantity)
+    # Как и при оформлении, сначала блокируем корзину, затем предложение.
+    # Если параллельный запрос уже оформил заказ, в него нельзя добавлять товар.
     basket = get_or_create_basket(user)
+    basket = (
+        Order.objects.select_for_update()
+        .filter(pk=basket.pk, user=user, status=OrderStatus.BASKET)
+        .first()
+    )
+    if basket is None:
+        raise OrderAlreadyProcessedError()
 
     offer = _get_offer_for_update(product_info_id)
 
@@ -144,6 +154,9 @@ def add_item(
         )
         .first()
     )
+
+    if item is not None and item.unit_price != offer.price:
+        raise OrderPriceChangedError()
 
     current_quantity = item.quantity if item is not None else 0
     new_quantity = current_quantity + quantity
@@ -377,7 +390,7 @@ def checkout(
             "product_info__shop",
         )
         .filter(order=basket)
-        .order_by("id")
+        .order_by("product_info_id", "id")
     )
 
     if not items:
