@@ -705,6 +705,13 @@ class OrderItem(models.Model):
         verbose_name="Количество",
     )
 
+    debited_quantity = models.PositiveIntegerField(
+        default=0,
+        editable=False,
+        verbose_name="Списано со склада",
+        help_text="Ноль для корзин, прежних заказов и возвращённых позиций.",
+    )
+
     unit_price = models.DecimalField(
         max_digits=12,
         decimal_places=2,
@@ -776,6 +783,13 @@ class OrderItem(models.Model):
             models.CheckConstraint(
                 condition=Q(quantity__gt=0),
                 name="order_item_quantity_positive",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(debited_quantity=0)
+                    | (Q(debited_quantity=F("quantity")) & Q(supplier_order__isnull=False))
+                ),
+                name="order_item_debit_valid",
             ),
             models.CheckConstraint(
                 condition=Q(
