@@ -4,7 +4,7 @@ from django.db import transaction
 
 from . import exceptions as errors
 from . import services
-from .models import Order, OrderStatusHistory, SupplierOrder
+from .models import Order, SupplierOrder
 from .states import (
     OrderStatus,
     SupplierOrderStatus,
@@ -44,28 +44,13 @@ def _set_part(part, target, actor, comment):
     return updated
 
 
-def _sync_order(order, parts, actor, comment):
-    """При частичной отмене итог может перескочить сразу несколько этапов."""
-    target = _summary(parts).status
-    if order.status == target:
-        return order
-    previous = order.status
-    order.status = target
-    order.save(update_fields=["status", "updated_at"])
-    OrderStatusHistory.objects.create(
-        order=order, previous_status=previous, new_status=target,
-        changed_by=actor, comment=comment,
-    )
-    return order
-
-
 def _cancel(order, parts, actor, comment):
     if not can_cancel_order(order.status) or not _summary(parts).can_cancel_all:
         raise errors.OrderCancellationNotAllowedError()
-    for part in parts:
-        if part.status != SupplierOrderStatus.CANCELED:
-            _set_part(part, SupplierOrderStatus.CANCELED, actor, comment)
-    return _sync_order(order, parts, actor, comment)
+    return services.change_order_status(
+        order_id=order.pk, new_status=OrderStatus.CANCELED,
+        changed_by=actor, comment=comment,
+    )
 
 
 @transaction.atomic
@@ -112,5 +97,6 @@ def update_supplier_order(*, part_id, actor, status, comment=""):
         raise errors.OrderConsistencyError()
     updated = _set_part(part, status, actor, comment)
     # Комментарий поставщика остаётся в истории его части.
-    _sync_order(order, parts, actor, "Изменён статус выполнения заказа.")
+    if updated.status != SupplierOrderStatus.CANCELED:
+        services.sync_order(order, parts, actor, "Изменён статус выполнения заказа.")
     return updated

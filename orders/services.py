@@ -3,12 +3,16 @@ from decimal import Decimal
 from typing import Iterable
 
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 from products.models import ProductInfo
 from users.models import Contact
 
+from . import inventory
 from .exceptions import (
+    OrderCancellationNotAllowedError,
+    OrderConsistencyError,
     BasketItemNotFoundError,
     EmptyBasketError,
     InsufficientStockError,
@@ -34,6 +38,7 @@ from .states import (
     OrderStatus,
     SupplierOrderStatus,
     can_transition_order_status,
+    summarize_supplier_order_statuses,
     can_transition_supplier_order_status,
 )
 
@@ -86,7 +91,7 @@ def _get_offer_for_update(product_info_id: int) -> ProductInfo:
     try:
         offer = (
             ProductInfo.objects
-            .select_for_update()
+            .select_for_update(of=("self",), no_key=True)
             .select_related("product", "shop")
             .get(pk=product_info_id)
         )
@@ -217,11 +222,6 @@ def set_item_quantity(
         item = (
             OrderItem.objects
             .select_for_update()
-            .select_related(
-                "product_info",
-                "product_info__product",
-                "product_info__shop",
-            )
             .get(
                 pk=item_id,
                 order=basket,
@@ -337,7 +337,7 @@ def _validate_checkout_items(
     total = Decimal("0.00")
 
     for item in items:
-        offer = _get_offer_for_update(item.product_info_id)
+        offer = item.product_info
 
         _check_stock(offer, item.quantity)
 
@@ -384,11 +384,6 @@ def checkout(
     items = list(
         OrderItem.objects
         .select_for_update()
-        .select_related(
-            "product_info",
-            "product_info__product",
-            "product_info__shop",
-        )
         .filter(order=basket)
         .order_by("product_info_id", "id")
     )
@@ -401,7 +396,9 @@ def checkout(
         contact_id=contact_id,
     )
 
+    inventory.lock_offers(items)
     total_amount = _validate_checkout_items(items)
+    inventory.debit(items)
 
     basket.status = OrderStatus.NEW
     basket.contact = contact
@@ -446,11 +443,14 @@ def checkout(
             total_amount=supplier_total,
         )
 
-        OrderItem.objects.filter(
+        changed = OrderItem.objects.filter(
             pk__in=[item.pk for item in shop_items],
+            order=basket, supplier_order__isnull=True, debited_quantity=0,
         ).update(
-            supplier_order=supplier_order,
+            supplier_order=supplier_order, debited_quantity=F("quantity"),
         )
+        if changed != len(shop_items):
+            raise OrderConsistencyError()
 
         SupplierOrderStatusHistory.objects.create(
             supplier_order=supplier_order,
@@ -509,6 +509,17 @@ def change_order_status(
     ):
         raise InvalidOrderTransitionError()
 
+    if normalized_status == OrderStatus.CANCELED:
+        parts = list(order.supplier_orders.select_for_update().order_by("pk"))
+        active = [p for p in parts if p.status != SupplierOrderStatus.CANCELED]
+        if parts and not summarize_supplier_order_statuses(
+            p.status for p in parts
+        ).can_cancel_all:
+            raise OrderCancellationNotAllowedError()
+        inventory.restore(order.pk, [p.pk for p in active])
+        for part in active:
+            _save_part_status(part, SupplierOrderStatus.CANCELED, changed_by, comment)
+
     previous_status = order.status
     order.status = normalized_status
 
@@ -547,6 +558,22 @@ def change_supplier_order_status(
     except ValueError as exc:
         raise InvalidSupplierOrderStatusError() from exc
 
+    if normalized_status == SupplierOrderStatus.CANCELED:
+        order_id = SupplierOrder.objects.values_list("order_id", flat=True).get(
+            pk=supplier_order_id,
+        )
+        parent = Order.objects.select_for_update().get(pk=order_id)
+        parts = list(parent.supplier_orders.select_for_update().order_by("pk"))
+        part = next((p for p in parts if p.pk == supplier_order_id), None)
+        if part is None:
+            raise OrderConsistencyError()
+        if not can_transition_supplier_order_status(part.status, normalized_status):
+            raise InvalidSupplierOrderTransitionError()
+        inventory.restore(order_id, [part.pk])
+        updated = _save_part_status(part, normalized_status, changed_by, comment)
+        sync_order(parent, parts, changed_by, "Изменён статус выполнения заказа.")
+        return updated
+
     supplier_order = (
         SupplierOrder.objects
         .select_for_update()
@@ -559,6 +586,10 @@ def change_supplier_order_status(
     ):
         raise InvalidSupplierOrderTransitionError()
 
+    return _save_part_status(supplier_order, normalized_status, changed_by, comment)
+
+
+def _save_part_status(supplier_order, normalized_status, changed_by, comment):
     previous_status = supplier_order.status
     supplier_order.status = normalized_status
 
@@ -578,3 +609,18 @@ def change_supplier_order_status(
     )
 
     return supplier_order
+
+
+def sync_order(order, parts, actor, comment):
+    """При частичной отмене итог может перескочить сразу несколько этапов."""
+    target = summarize_supplier_order_statuses(p.status for p in parts).status
+    if order.status == target:
+        return order
+    previous = order.status
+    order.status = target
+    order.save(update_fields=["status", "updated_at"])
+    OrderStatusHistory.objects.create(
+        order=order, previous_status=previous, new_status=target,
+        changed_by=actor, comment=comment,
+    )
+    return order
