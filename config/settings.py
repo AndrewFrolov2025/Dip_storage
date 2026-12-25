@@ -43,6 +43,7 @@ INSTALLED_APPS = [
 
     # Third-party applications
     "rest_framework",
+    "rest_framework.authtoken",
 
     # Local applications
     "users.apps.UsersConfig",
@@ -163,3 +164,11 @@ MEDIA_ROOT = BASE_DIR / "media"
 
 # Default primary key field type
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework.authentication.TokenAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
+        "rest_framework.authentication.BasicAuthentication",
+    ],
+}
