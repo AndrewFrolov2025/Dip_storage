@@ -24,6 +24,9 @@ urlpatterns = [
     # Пользователи и авторизация
     path("api/v1/users/", include("users.api.urls")),
 
+    # Каталог
+    path("api/v1/", include("products.api.urls")),
+
     # Корзина и заказы
     path("api/v1/", include("orders.urls")),
 ]
